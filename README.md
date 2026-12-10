@@ -4,7 +4,7 @@
 
 The database has been updated previously with publication of [McCartin et al., 2024; PeerJ](https://doi.org/10.7717/peerj.18607) and [McCartin et al., 2026; Molecular Ecology Resources](https://doi.org/10.1111/1755-0998.70130). For the foreseeable future the database will be updated on a biannual basis and whenever I am aware of large submissions of 28S data to GenBank. The data for this curated database is all scraped from NCBI NT.
 
-The root directory contains a shell script that conducts taxonomic assignment using BLAST and the most updated version of the database. Instructions for using this tool can be found {on my website}(https://lukejmccartin.github.io/referencedatabase/).
+The root directory contains a shell script that conducts taxonomic assignment using BLAST and the most updated version of the database. Instructions for using this tool can be found [on my website](https://lukejmccartin.github.io/referencedatabase/).
 
 ## September 2025
 
