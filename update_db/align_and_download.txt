@@ -1,0 +1,121 @@
+I want to target the sequences that match the eDNA barcode, based on whether or not they align with the barcode. Ideally this dataset would include all taxa that could be amplified using the 28S markers. For this purpose, I am going to use the ASVs from McCartin et al., 2025 that investigated 28S sequences in pelagic and benthic environments using CTD casts at various distances above the seafloor.
+
+```{bash}
+
+mkdir ./nt_update/blast_align/
+
+mamba run -n blast makeblastdb -in ./nt_update/McCartin_et_al_eDNA_28S_ASVs_toAlign.fasta -out ./nt_update/blast_align/McCartin_et_al_eDNA_28S_ASVs -dbtype nucl -parse_seqids
+
+mamba run -n blast blastn -db ./nt_update/blast_align/McCartin_et_al_eDNA_28S_ASVs -query ./nt_update/28S_GenBank_20261208_stripped.fasta -out ./nt_update/BLAST_aligned_results.txt -outfmt "6 qseqid qlen sseqid slen length qcovs pident evalue" -max_target_seqs 10 -max_hsps 1
+
+```
+
+Next, we'll take these BLAST hits back into R to determine which sequences have good alignments to the reference barcode.
+
+```{r}
+
+library(tidyverse)
+library(taxize)
+
+dbblast <- read_delim('./nt_update/BLAST_aligned_results.txt', delim = "\t", col_names = c("qseqid", "qlen", "sseqid", "slen", "length", "qcovs", "pident", "evalue"))
+
+# finding top shared taxonomy
+
+dbblastAligned <- dbblast %>%
+  group_by(qseqid) %>%
+  filter(pident == max(pident)) %>%
+  filter(qcovs > 75) %>%
+  summarise(qcovs = paste(qcovs, collapse = "|"),
+  pident = paste(pident, collapse = "|"),
+  seqs = paste(sseqid, collapse = "|"))
+
+# The first column of this file are the sequence accessions to use... let's then filter our specimen metadata
+accessionsAligned <- str_c(dbblastAligned$qseqid, collapse = "|")
+
+lsuDfAligned <- lsuDf %>%
+  filter(str_detect(accessionsAligned, assemblyacc))
+
+# check lengths
+length(lsuDfAligned$assemblyacc) == length(dbblastAligned$qseqid)
+
+# it would be nice to grab some taxonomic information for these records to see what is included in the database.
+lsuDfAligned$taxuid <- as.character(genbank2uid(lsuDfAligned$assemblyacc))
+
+# retrieve the taxonomy
+taxonomy <- classification(unique(lsuDfAligned$taxuid), db = "ncbi")
+
+taxonomySubset <- list()
+
+for (i in 1:length(taxonomy)) {
+  dat <- as.data.frame(taxonomy[[i]])
+  dat_filt <- filter(dat, rank %in% c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  dat_filt$query <- names(taxonomy)[i]
+  taxonomySubset[[i]] <- dat_filt
+}
+
+# bind these together
+taxonomyBound <- bind_rows(taxonomySubset)
+
+taxonomyDistinct <- distinct(taxonomyBound)
+
+# spread the data and export it as a table to save
+taxonomyWide <- taxonomyDistinct %>%
+  select(name, rank, query) %>%
+  spread(key = "rank", value = "name")
+
+# merge back to the database
+lsuDfAlignedTax <- lsuDfAligned %>%
+  left_join(taxonomyWide, by = c("taxuid" = "query"))
+
+# looks good! Now we can export the sequence metadata that aligned
+# before exporting, we need to remove all commas in the data for downstream analysis
+lsuDfAlignedTax <- lsuDfAlignedTax %>%
+  mutate(across(where(is.character), ~ str_replace_all(., ",", "")))
+
+write_csv(lsuDfAlignedTax,  "./nt_update/28S_GenBank_aligned_20261208.csv")
+
+# taxonomic summary of records
+lsuDfAlignedTax %>%
+  group_by(class) %>%
+  summarise(n = length(assemblyacc))
+
+```
+
+Re-download the sequences that align
+
+```{r}
+
+library(tidyverse)
+
+accessionsAligned <- lsuDfAlignedTax$assemblyacc
+
+chunks <- split(accessionsAligned, ceiling(seq_along(accessionsAligned) / 100))
+
+# Post the first chunk to initialize Web History
+history <- entrez_post(db = "nuccore", id = chunks[[1]], use_history = TRUE)
+
+# Fetch data chunk by chunk or append IDs
+data <- c()
+
+for (i in seq_along(chunks)) {
+  # Post each chunk individually
+  historyChunk <- entrez_post(db = "nuccore", id = chunks[[i]], use_history = TRUE)
+  
+  # Fetch data for this chunk
+  dataChunk <- entrez_fetch(
+    db = "nuccore",
+    web_history = historyChunk,
+    rettype = "fasta",   # Change to "gb" or your required format
+    retmode = "text"
+  )
+  
+  data <- c(data, dataChunk)
+  
+  # Pause to respect NCBI rate limit (3 req/sec without API key)
+  Sys.sleep(0.35)
+}
+
+#write the output file
+write(data, file = "./nt_update/28S_GenBank_aligned_20261208.fasta")
+
+```

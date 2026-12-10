@@ -1,0 +1,417 @@
+---
+title: "28S eDNA Reference Database Update Pipeline"
+format:
+    html:
+        fig_width: 6
+        fig-height: 4
+        code-fold: true
+engine: jupyter
+---
+
+Luke McCartin, PhD
+December 8, 2026
+
+This markdown contains all of the necessary code to update the curated 28S eDNA reference database. The database has been updated previously with publication of [McCartin et al., 2024; PeerJ](https://doi.org/10.7717/peerj.18607) and [McCartin et al., 2026; Molecular Ecology Resources](https://doi.org/10.1111/1755-0998.70130). For the foreseeable future the database will be updated on a biannual basis and whenever I am aware of large submissions of 28S data to GenBank. The data for this curated database is all scraped from NCBI NT.
+
+Big thanks to Dr. Meredith Everett for sharing her code for downloading data from GenBank using rentez.
+
+# Downloaded and preparing sequence data
+
+```{r}
+library(rentrez)
+library(tidyverse)
+library(taxize)
+
+searchTerms <- "(Cnidaria[Organism] OR Ctenophora[Organism] OR Calcarea[Organism]) AND (28S[Title] OR large subunit[Title]) NOT mitochondrion[Filter] AND biomol_genomic[PROP] NOT wgs[PROP])"
+
+records <- entrez_search(db = "nuccore", term = searchTerms)
+print(records$count) # 22,407 sequences on December 9, 2026 that match the search terms
+
+search <- entrez_search(db = "nuccore", term = searchTerms, retmax = records$count, use_history = TRUE)
+
+# initialize a list
+seqList <- vector("list", search$count)
+
+# populate the list in batches of 100 sequences
+for(i in seq(1, search$count, 100)){
+
+  end_index <- min(i + 100 - 1, search$count)
+
+  entrezPost <- entrez_post(db = "nuccore", id = search$ids[i:end_index])
+
+  summaries <- entrez_summary(db = "nuccore", web_history = entrezPost)
+  
+  if (inherits(summaries, "esummary")) {
+
+    summaries <- list(summaries)
+
+  }
+  
+  # Force the batch to be a simple list of objects
+  # This strips the 'esummary_list' attribute that causes the shredding
+  seqList[i:end_index] <- as.list(summaries)
+
+  cat("Unified record count:", end_index, "\r")
+
+}
+
+# list desired fields
+fields <- c("uid", "caption", "assemblyacc", "organism", "slen", "subtype", "subname")
+
+# create the data frame
+rowsList <- lapply(seqList, function(x) {
+    
+  if(is.null(x)) return(NULL)
+  
+  #Manually pull the fields. If the field doesn't exist in this record, result is NULL.
+  raw_data <- x[fields]
+  
+  #Force NULLs to NA so the dimensions match
+  raw_data[sapply(raw_data, is.null)] <- NA
+  
+  #Create the data frame and set the column names
+  df_row <- as.data.frame(lapply(raw_data, as.character), stringsAsFactors = FALSE)
+  colnames(df_row) <- fields
+  
+  #Take care of instances where a sequence has two NCBI Accession numbers
+  #This often occurs with whole mitogenomes, once they get accessioned into refseq
+  #The two fields in question are "caption" and "assemblyacc".  "Caption" is the primary
+  #accession value in Genbank, and assemblyacc is a secondary accession, ususally the original
+  #This fills in values where assemblycc is blank
+  if (is.na(df_row$assemblyacc)) {
+    df_row$assemblyacc <- df_row$caption
+  }
+  
+  return(df_row)
+})
+
+# Remove any NULLs (failed downloads) before binding the rows together
+rowsList <- rowsList[!sapply(rowsList, is.null)]
+
+# Combine everything into a dataframe 
+lsuDf <- do.call(rbind, rowsList)
+
+# Clean up any remaining NAs (like in organism or subtype)
+lsuDf[is.na(lsuDf)] <- ""
+
+# verify the output
+head(lsuDf)
+
+# I want to list the samples that have voucher specimens in natural history museums
+institutionsGBIF <- read_delim("./update_db/institutions_GBIF_20261208.tsv", delim = "\t")
+
+museums <- institutionsGBIF %>%
+  filter(str_detect(type, "Museum")) %>%
+  select(code, name, country) %>%
+  distinct()
+
+museumCodes <- unique(museums$code)
+
+# let's filter the records to those with museum vouchers and flag those that are type materials
+codesPattern <- str_c(museumCodes, collapse = "|")
+
+lsuDf <- lsuDf %>%
+  mutate(museumVoucher = if_else(str_detect(subname, codesPattern), "yes", "no")) %>%
+  mutate(type = if_else(str_detect(subtype, "type_material") | str_detect(subname, "paratype|holotype|Paratype|Holotype"), "yes", "no"))
+
+# it would be nice to grab some taxonomic information for these records to see what is included in the database.
+lsuDf$taxuid <- as.character(genbank2uid(lsuDf$assemblyacc))
+
+# retrieve the taxonomy
+taxonomy <- classification(unique(lsuDf$taxuid), db = "ncbi")
+
+taxonomySubset <- list()
+
+for (i in 1:length(taxonomy)) {
+  dat <- as.data.frame(taxonomy[[i]])
+  dat_filt <- filter(dat, rank %in% c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  dat_filt$query <- names(taxonomy)[i]
+  taxonomySubset[[i]] <- dat_filt
+}
+
+# bind these together
+taxonomyBound <- bind_rows(taxonomySubset)
+
+taxonomyDistinct <- distinct(taxonomyBound)
+
+# spread the data and export it as a table to save
+taxonomyWide <- taxonomyDistinct %>%
+  select(name, rank, query) %>%
+  spread(key = "rank", value = "name")
+
+# merge back to the database
+lsuDfTax <- lsuDf %>%
+  left_join(taxonomyWide, by = c("taxuid" = "query"))
+
+# looks good! Now we can export the sequence metadata that aligned
+# before exporting, we need to remove all commas in the data for downstream analysis
+lsuDfTax <- lsuDfTax %>%
+  mutate(across(where(is.character), ~ str_replace_all(., ",", "")))
+
+write_csv(lsuDfTax,  "./update_db/28S_GenBank_20261208.csv")
+
+# let's quickly summarise the num of records in each phyla
+lsuDfTax %>%
+  group_by(class) %>%
+  summarise(n = length(assemblyacc))
+
+```
+
+# Downloading corresponding sequences and filtering the data to sequences that align to the barcode region
+
+First, we'll download all of the sequences and BLAST against
+
+```{r}
+# next, we need the sequences!
+# before downloading, let's visualize their length...
+lsuDfTax$slen <- as.numeric(lsuDfTax$slen)
+
+ggplot(lsuDfTax) +
+  geom_histogram(aes(x = slen))
+
+# this looks a lot better... the genomic sequences are dropped
+
+# we'll do this in chunks of 100 as well
+accessions <- lsuDfTax$assemblyacc
+
+chunks <- split(accessions, ceiling(seq_along(accessions) / 100))
+
+# Post the first chunk to initialize Web History
+history <- entrez_post(db = "nuccore", id = chunks[[1]], use_history = TRUE)
+
+# Fetch data chunk by chunk or append IDs
+data <- c()
+
+for (i in seq_along(chunks)) {
+  # Post each chunk individually
+  historyChunk <- entrez_post(db = "nuccore", id = chunks[[i]], use_history = TRUE)
+  
+  # Fetch data for this chunk
+  dataChunk <- entrez_fetch(
+    db = "nuccore",
+    web_history = historyChunk,
+    rettype = "fasta",   # Change to "gb" or your required format
+    retmode = "text"
+  )
+  
+  data <- c(data, dataChunk)
+  
+  # Pause to respect NCBI rate limit (3 req/sec without API key)
+  Sys.sleep(0.35)
+}
+
+#write the output file
+write(data, file = "./update_db/28S_GenBank_20261208.fasta")
+
+```
+
+Stripping the text after the accession numbers.
+```{bash}
+
+sed 's/ .*//' ./update_db/28S_GenBank_20261208.fasta > ./update_db/28S_GenBank_20261208_stripped.fasta
+
+```
+
+# Testing the database
+
+Let's test the database on a query sequence to make sure it functions properly
+
+```{bash}
+
+mkdir ./update_db/blast_new_20261210/
+
+mamba run -n blast makeblastdb -in ./update_db/28S_GenBank_20261208_stripped.fasta -out ./update_db/blast_new_20261210/28S_GenBank_20261208 -dbtype nucl -parse_seqids
+
+mamba run -n blast blastn -db ./update_db/blast_new_20261210/28S_GenBank_20261208 -query ./update_db/PR_rep-seqs_test.fasta -out ./update_db/BLASTDB_test.txt -outfmt "6 qseqid qlen sseqid slen length qcovs pident evalue" -max_target_seqs 10 -max_hsps 1
+
+```
+
+Analyzing the hits.
+
+```{r}
+
+library(tidyverse)
+library(robis)
+library(taxize)
+
+blastTest <- read_delim('./update_db/BLASTDB_test.txt', delim = "\t", col_names = c("qseqid", "qlen", "sseqid", "slen", "length", "qcovs", "pident", "evalue"))
+
+blastTestTop <- blastTest %>%
+  filter(qcovs > 0.75) %>%
+  group_by(qseqid) %>%
+  filter(pident == max(pident))
+
+# let's also get the ncbi taxonomy for these sequences
+accessions <- unique(blastTestTop$sseqid)
+
+ids_df <- data.frame(acc_id = accessions)
+
+# get the genbank ids
+ids_df$uid <- as.character(genbank2uid(ids_df$acc_id))
+
+# let's get the ids
+taxonomy <- classification(unique(ids_df$uid), db = "ncbi")
+
+taxonomySubset <- list()
+
+for (i in 1:length(taxonomy)) {
+  dat <- as.data.frame(taxonomy[[i]])
+  dat_filt <- filter(dat, rank %in% c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  dat_filt$query <- names(taxonomy)[i]
+  taxonomySubset[[i]] <- dat_filt
+}
+
+# bind these together
+taxonomyBound <- bind_rows(taxonomySubset)
+
+taxonomyDistinct <- distinct(taxonomyBound)
+
+# spread the data and export it as a table to save
+taxonomyWide <- taxonomyDistinct %>%
+  select(name, rank, query) %>%
+  spread(key = "rank", value = "name")
+
+# merge back to the BLAST hits
+blastTestTopTax <- blastTestTop %>%
+  left_join(ids_df, by = c("sseqid" = "acc_id")) %>%
+  left_join(taxonomyWide, by = c("uid" = "query")) %>%
+  select(qseqid, kingdom, phylum, class, order, family, genus, species, sseqid, pident)
+
+# this is the first file to export, the "top hits" with species included
+write_csv(blastTestTopTax, "./update_db/blast_db_test_tophits.csv")
+
+# from here, we'll get the shared taxonomy to genus level based on the top hits
+blastTestTopSharedTax <- blastTestTopTax %>%
+  group_by(qseqid) %>%
+  summarize(Phylum = if_else(length(unique(phylum)) > 1, NA, phylum[1]),
+            Class = if_else(length(unique(class)) > 1, NA, class[1]),
+            Order = if_else(length(unique(order)) > 1, NA, order[1]),
+            Family = if_else(length(unique(family)) > 1, NA, family[1]),
+            Genus = if_else(length(unique(genus)) > 1, NA, genus[1]),
+            Species = if_else(length(unique(species)) > 1, NA, species[1]),
+            Percent_ident = unique(pident)) %>%
+  mutate(Species = str_replace(Species, "\\.", "")) %>%
+  mutate(Species = str_replace(Species, "^([A-Z][a-z]+ [a-z]+) .*", "\\1")) %>%
+  mutate(Species = if_else(str_detect(Species, "environmental|sp|cf"), NA, Species))
+
+# I'd also like to incorporate some geographic information into this hit list, but pulling information for each GB accession is tricky.
+# For now the database includes all sequences from every ocean.
+# For now I can flag the records based on the ocean basins they occur in using ROBIS to help with data interpretation.
+
+regions <- area()
+
+iho <- regions %>% 
+  filter(type == "iho")
+
+regionOfInterest <- readline(prompt = "Enter the IHO region of the sea where your data were collected: ")
+
+# next for families
+
+families <- unique(blastTestTopSharedTax$Family)[!is.na(unique(blastTestTopSharedTax$Family))]
+
+familyOccurence <- list()
+
+for(j in 1:length(families)) {
+
+  check <- checklist(families[j], areaid = filter(iho, name == regionOfInterest)$id)
+
+  if(dim(check)[1] > 0) {
+
+    familyOccurence[[j]] <- data.frame(Family = families[j], familyRegionFlag = paste("Records found in OBIS from ", regionOfInterest))
+
+  } else {
+
+    familyOccurence[[j]] <- data.frame(Family = families[j], familyRegionFlag = paste("NO records found in OBIS from ", regionOfInterest))
+    
+    }
+
+}
+
+familyOccurenceDf <- bind_rows(familyOccurence)
+
+# first for genera
+
+genera <- unique(blastTestTopSharedTax$Genus)[!is.na(unique(blastTestTopSharedTax$Genus))]
+
+genusOccurence <- list()
+
+for(j in 1:length(genera)) {
+
+  check <- checklist(genera[j], areaid = filter(iho, name == regionOfInterest)$id)
+
+  if(dim(check)[1] > 0) {
+
+    genusOccurence[[j]] <- data.frame(Genus = genera[j], genusRegionFlag = paste("Records found in OBIS from ", regionOfInterest))
+
+  } else {
+
+    genusOccurence[[j]] <- data.frame(Genus = genera[j], genusRegionFlag = paste("NO records found in OBIS from ", regionOfInterest))
+    
+    }
+
+}
+
+genusOccurenceDf <- bind_rows(genusOccurence)
+
+# and for species
+
+species <- unique(blastTestTopSharedTax$Species)[!is.na(unique(blastTestTopSharedTax$Species))]
+
+speciesOccurence <- list()
+
+for(j in 1:length(species)) {
+
+  check <- checklist(species[j], areaid = filter(iho, name == regionOfInterest)$id)
+
+  if(dim(check)[1] > 0) {
+
+    speciesOccurence[[j]] <- data.frame(Species = species[j], speciesRegionFlag = paste("Records found in OBIS from ", regionOfInterest))
+
+  } else {
+
+    speciesOccurence[[j]] <- data.frame(Species = species[j], speciesRegionFlag = paste("NO records found in OBIS from ", regionOfInterest))
+    
+  }
+
+}
+
+speciesOccurenceDf <- bind_rows(speciesOccurence)
+
+# now we can merge this with the taxonomic assignments
+blastTestTopSharedTaxRegionFlag <- blastTestTopSharedTax %>%
+  left_join(familyOccurenceDf) %>%
+  left_join(genusOccurenceDf) %>%
+  left_join(speciesOccurenceDf)
+
+# write this file
+write_csv(blastTestTopSharedTaxRegionFlag, "./update_db/blast_db_test_shared_taxonomy.csv")
+
+```
+
+# Finalize and move files to root directory
+
+First, the .csv file that contains all of the data.
+
+```{r}
+
+library(tidyverse)
+
+df <- read_csv("./update_db/28S_GenBank_20261208.csv")
+
+dfFinal <- df %>%
+  select(assemblyacc, slen, museumVoucher, type, phylum, class, order, family, genus, species) %>%
+  rename("Accession" = assemblyacc, "sequenceLength" = slen, "hasMuseumVoucher" = museumVoucher, "typeStatus" = type, "Phylum" = phylum, "Class" = class, "Order" = order, "Family" = family, "Genus" = genus, "Species" = species)
+
+write_csv(dfFinal, "./28S_eDNA_database_20261210.csv")
+
+```
+
+Next the fasta with all of the sequences and the BLAST database.
+
+```{bash}
+
+cp ./update_db/28S_GenBank_20261208_stripped.fasta ./28S_eDNA_database_20261210.fasta
+
+cp -r ./update_db/blast_new_20261210/ ./blast_database
+
+```
