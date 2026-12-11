@@ -6,7 +6,7 @@
   "description": "./update_db/28S_GenBank_20261208_stripped.fasta",
   "number-of-letters": 19905399,
   "number-of-sequences": 21051,
-  "last-updated": "2026-12-10T15:55:00",
+  "last-updated": "2026-12-11T12:00:00",
   "number-of-volumes": 1,
   "bytes-total": 8628927,
   "bytes-to-cache": 5342000,

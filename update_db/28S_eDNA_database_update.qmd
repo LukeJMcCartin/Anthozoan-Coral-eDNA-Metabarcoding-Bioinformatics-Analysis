@@ -97,23 +97,6 @@ lsuDf[is.na(lsuDf)] <- ""
 # verify the output
 head(lsuDf)
 
-# I want to list the samples that have voucher specimens in natural history museums
-institutionsGBIF <- read_delim("./update_db/institutions_GBIF_20261208.tsv", delim = "\t")
-
-museums <- institutionsGBIF %>%
-  filter(str_detect(type, "Museum")) %>%
-  select(code, name, country) %>%
-  distinct()
-
-museumCodes <- unique(museums$code)
-
-# let's filter the records to those with museum vouchers and flag those that are type materials
-codesPattern <- str_c(museumCodes, collapse = "|")
-
-lsuDf <- lsuDf %>%
-  mutate(museumVoucher = if_else(str_detect(subname, codesPattern), "yes", "no")) %>%
-  mutate(type = if_else(str_detect(subtype, "type_material") | str_detect(subname, "paratype|holotype|Paratype|Holotype"), "yes", "no"))
-
 # it would be nice to grab some taxonomic information for these records to see what is included in the database.
 lsuDf$taxuid <- as.character(genbank2uid(lsuDf$assemblyacc))
 
@@ -157,9 +140,7 @@ lsuDfTax %>%
 
 ```
 
-# Downloading corresponding sequences and filtering the data to sequences that align to the barcode region
-
-First, we'll download all of the sequences and BLAST against
+# Downloading corresponding sequences .fasta
 
 ```{r}
 # next, we need the sequences!
@@ -212,7 +193,7 @@ sed 's/ .*//' ./update_db/28S_GenBank_20261208.fasta > ./update_db/28S_GenBank_2
 
 ```
 
-# Testing the database
+# Creating and testing a BLAST database
 
 Let's test the database on a query sequence to make sure it functions properly
 
@@ -392,17 +373,55 @@ write_csv(blastTestTopSharedTaxRegionFlag, "./update_db/blast_db_test_shared_tax
 
 First, the .csv file that contains all of the data.
 
+Before export, I'd like to add some metadata to this sample data.
+
 ```{r}
 
 library(tidyverse)
 
 df <- read_csv("./update_db/28S_GenBank_20261208.csv")
 
-dfFinal <- df %>%
-  select(assemblyacc, slen, museumVoucher, type, phylum, class, order, family, genus, species) %>%
+# I want to list the samples that have voucher specimens in natural history museums
+institutionsGBIF <- read_delim("./update_db/institutions_GBIF_20261208.tsv", delim = "\t")
+
+museums <- institutionsGBIF %>%
+  filter(str_detect(type, "Museum")) %>%
+  select(code, name, country) %>%
+  distinct()
+
+museumCodes <- unique(museums$code)
+
+# let's flag the samples with museum vouchers and those that are type materials
+# first, let's pull out the museum voucher IDs as their own elements
+dfFlags <- df %>%
+  mutate(position = map_int(str_split(subtype, fixed("|")), ~ match("specimen_voucher", .x))) %>%
+  mutate(voucherID = map2_chr(str_split(subname, fixed("|")), position, ~ .x[.y]))
+
+# next, we can see if they contain out list of museum codes
+codesPattern <- str_c("^", museumCodes, collapse = "|")
+
+dfFlagsVouchers <- dfFlags %>%
+  mutate(museumVoucher = if_else(str_detect(voucherID, codesPattern), "yes", "no"),
+  type = if_else(str_detect(subtype, "type_material") | str_detect(subname, "paratype|holotype|Paratype|Holotype"), "yes", "no"))
+ 
+dfFlagsVouchersCodes <- dfFlagsVouchers %>% 
+ mutate(museumCode = str_extract(voucherID, codesPattern))
+
+# join with museums
+museumsDedup <- museums %>%
+  group_by(code) %>%
+  summarise(Museums = str_c(name, collapse = "|"),
+  Countries = str_c(country, collapse = "|"))
+
+dfFlagsVouchersMuseums <- dfFlagsVouchersCodes %>%
+  left_join(museumsDedup, by = c("museumCode" = "code"))
+
+dfExport <- dfFlagsVouchersMuseums %>%
+  select(assemblyacc, slen, phylum, class, order, family, genus, species, museumVoucher, voucherID, museumCode, Museums, Countries, type) %>%
   rename("Accession" = assemblyacc, "sequenceLength" = slen, "hasMuseumVoucher" = museumVoucher, "typeStatus" = type, "Phylum" = phylum, "Class" = class, "Order" = order, "Family" = family, "Genus" = genus, "Species" = species)
 
-write_csv(dfFinal, "./28S_eDNA_database_20261210.csv")
+# now we can write this for some manual editing
+write_csv(dfExport, "./28S_eDNA_database_20261210.csv")
 
 ```
 
